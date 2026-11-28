@@ -490,15 +490,81 @@ function jobEnd(ok,msg){
   $("progMeta").textContent="Tổng thời gian: "+Math.round((Date.now()-jobStart)/1000)+" giây.";
   refreshButtons();
 }
+async function bridgeDecodeAv1(file){
+  // Mượn chính trình duyệt giải mã AV1 (trình duyệt phát được AV1, lõi FFmpeg thì không):
+  // phát file + ghi lại bằng MediaRecorder ra WebM, rồi dùng lõi chuyển WebM sang MP4 H.264.
+  try{
+    if(!window.MediaRecorder) return null;
+    const url=URL.createObjectURL(file);
+    const v=document.createElement("video");
+    v.playsInline=true; v.preload="auto"; v.src=url;
+    await new Promise((res,rej)=>{ const to=setTimeout(()=>rej(new Error("metadata timeout")),15000); v.onloadedmetadata=()=>{ clearTimeout(to); res(); }; v.onerror=()=>{ clearTimeout(to); rej(new Error("browser cannot decode")); }; });
+    if(!v.videoWidth) return null;
+    const dur=v.duration;
+    let ac=null, audioDest=null;
+    try{
+      ac=new (window.AudioContext||window.webkitAudioContext)();
+      const srcNode=ac.createMediaElementSource(v);
+      audioDest=ac.createMediaStreamDestination();
+      const g=ac.createGain(); g.gain.value=0;
+      srcNode.connect(audioDest); srcNode.connect(g); g.connect(ac.destination);
+      if(ac.state==="suspended") await ac.resume();
+    }catch(e){ ac=null; }
+    const cap=v.captureStream?v.captureStream():(v.mozCaptureStream?v.mozCaptureStream():null);
+    if(!cap) return null;
+    const tracks=[...cap.getVideoTracks()];
+    if(audioDest) tracks.push(...audioDest.stream.getAudioTracks()); else tracks.push(...cap.getAudioTracks());
+    const stream=new MediaStream(tracks);
+    const mime=["video/webm;codecs=vp9,opus","video/webm;codecs=vp8,opus","video/webm"].find(m=>{ try{ return MediaRecorder.isTypeSupported(m); }catch(e){ return false; } })||"";
+    const rec=new MediaRecorder(stream, mime?{mimeType:mime, videoBitsPerSecond:8*1024*1024}:{videoBitsPerSecond:8*1024*1024});
+    const chunks=[];
+    rec.ondataavailable=e=>{ if(e.data&&e.data.size) chunks.push(e.data); };
+    const stopped=new Promise(res=>{ rec.onstop=res; });
+    v.currentTime=0;
+    rec.start(500);
+    pushLog("🎬 Đang mượn trình duyệt giải mã AV1 — chạy theo thời gian thật, khoảng "+Math.round(dur||0)+" giây. Đừng đóng tab…");
+    try{ await v.play(); }catch(e){ v.muted=true; await v.play(); }
+    await new Promise(res=>{ v.onended=res; setTimeout(res,((dur||0)+10)*1000); });
+    try{ rec.stop(); }catch(e){}
+    await stopped;
+    if(ac){ try{ ac.close(); }catch(e){} }
+    URL.revokeObjectURL(url);
+    const webm=new Blob(chunks,{type:"video/webm"});
+    if(webm.size<10000) return null;
+    pushLog("✅ Trình duyệt đã giải mã xong — đang chuyển bản ghi sang MP4 để xử lý tiếp…");
+    ffmpeg.FS("writeFile","bridge.webm", await FFmpeg.fetchFile(webm));
+    await ffmpeg.run("-i","bridge.webm","-threads","1","-c:v","libx264","-preset","veryfast","-crf","20","-c:a","aac","-b:a","160k","bridge.mp4");
+    const data=ffmpeg.FS("readFile","bridge.mp4");
+    ["bridge.webm","bridge.mp4"].forEach(n=>{ try{ ffmpeg.FS("unlink",n); }catch(e){} });
+    if(!data||data.length<1000) return null;
+    return new Blob([data.buffer],{type:"video/mp4"});
+  }catch(e){ return null; }
+}
 async function runFFmpeg(args, inputs, outName){
   // inputs: [{name, file|blob}]
   for(const inp of inputs){ ffmpeg.FS("writeFile", inp.name, await FFmpeg.fetchFile(inp.file)); }
-  await ffmpeg.run(...args);
-  const data=ffmpeg.FS("readFile", outName);
-  if(!data||data.length<100) throw new Error("empty output");
-  const all=[...inputs.map(i=>i.name), outName, "list.txt"];
-  all.forEach(n=>{ try{ffmpeg.FS("unlink",n);}catch(e){} });
-  return new Blob([data.buffer]);
+  const cleanup=()=>{ [...inputs.map(i=>i.name), outName, "list.txt"].forEach(n=>{ try{ ffmpeg.FS("unlink",n); }catch(e){} }); };
+  const attempt=async()=>{
+    await ffmpeg.run(...args);
+    const data=ffmpeg.FS("readFile", outName);
+    if(!data||data.length<100) throw new Error("empty output");
+    return new Blob([data.buffer]);
+  };
+  try{
+    const blob=await attempt(); cleanup(); return blob;
+  }catch(e){
+    const decodeFail = e && (e.message==="empty output" || /readFile/i.test(e.message||""));
+    if(decodeFail && inputs.length===1 && inputs[0].file && /Video: av1/i.test(logLines.join("\n"))){
+      pushLog("⚠️ Phát hiện codec AV1 — lõi không đọc trực tiếp được, đang mượn trình duyệt giải mã…");
+      const bridged=await bridgeDecodeAv1(inputs[0].file);
+      if(bridged){
+        try{ ffmpeg.FS("unlink", outName); }catch(_){}
+        ffmpeg.FS("writeFile", inputs[0].name, await FFmpeg.fetchFile(bridged));
+        const blob=await attempt(); cleanup(); return blob;
+      }
+    }
+    cleanup(); throw e;
+  }
 }
 function showResult(boxId, blob, filename, isAudio){
   const box=$(boxId); box.style.display="block"; box.innerHTML="";
@@ -513,6 +579,7 @@ function showResult(boxId, blob, filename, isAudio){
   box.appendChild(a);
   box.scrollIntoView({behavior:"smooth",block:"center"});
 }
+function av1Note(){ return /Video: av1/i.test(logLines.join("\n")) ? " File này dùng codec AV1 — app đã thử mượn trình duyệt giải mã nhưng không thành công (có thể trình duyệt này cũng không phát được AV1). Cách còn lại: mở file bằng CapCut hoặc VLC trên máy, xuất lại sang MP4 (H.264) rồi đưa vào app." : ""; }
 function resetEngine(){ try{ if(ffmpeg) ffmpeg.exit(); }catch(e){} ffmpeg=null; engineReady=false; $("engineStatus").innerHTML="⚙️ Bộ xử lý vừa gặp lỗi nên đã được <b>đặt lại</b> — lần chạy tới sẽ tự nạp lại lõi, bạn cứ bấm chạy lại."; $("btnLoad").disabled=false; $("btnLoad").textContent="⬇️ Nạp bộ xử lý"; }
 function refreshButtons(){
   const eb=$("edExport"); if(eb) eb.disabled = busy;
@@ -574,7 +641,7 @@ $("cvGo").addEventListener("click", async ()=>{
     const blob=await runFFmpeg(args,[{name:inName,file:cv.file}],"out."+fmt);
     showResult("cvResult", blob, outName, audioOnly);
     jobEnd(true,"Convert xong!");
-  }catch(e){ resetEngine(); jobEnd(false,"Convert lỗi — xem nhật ký bên trên. Thường do định dạng gốc lạ hoặc file quá nặng."); }
+  }catch(e){ resetEngine(); jobEnd(false,"Convert lỗi — xem nhật ký bên trên. Thường do định dạng gốc lạ hoặc file quá nặng."+av1Note()); }
 });
 
 /* ---------- CUT ---------- */
@@ -636,7 +703,7 @@ $("ctGo").addEventListener("click", async ()=>{
     const blob=await runFFmpeg(args,[{name:inName,file:ct.file}],"out."+outExt);
     showResult("ctResult", blob, baseOf(ct.file.name)+"_cat."+outExt, isAud);
     jobEnd(true,"Cắt xong!");
-  }catch(err){ resetEngine(); jobEnd(false,"Cắt lỗi — xem nhật ký. Thử đổi sang chế độ Chính xác nếu đang dùng Nhanh."); }
+  }catch(err){ resetEngine(); jobEnd(false,"Cắt lỗi — xem nhật ký. Thử đổi sang chế độ Chính xác nếu đang dùng Nhanh."+av1Note()); }
 });
 
 /* ---------- MERGE ---------- */
@@ -711,7 +778,7 @@ $("mgGo").addEventListener("click", async ()=>{
       showResult("mgResult", blob, "video-da-noi.mp4", false);
     }
     jobEnd(true,"Nối xong!");
-  }catch(e){ resetEngine(); jobEnd(false,"Nối lỗi — xem nhật ký. Nếu dùng Nối nhanh mà lỗi, các file khác thông số nhau: hãy chọn Chuẩn hoá."); }
+  }catch(e){ resetEngine(); jobEnd(false,"Nối lỗi — xem nhật ký. Nếu dùng Nối nhanh mà lỗi, các file khác thông số nhau: hãy chọn Chuẩn hoá."+av1Note()); }
 });
 </script>
 <script>
@@ -1350,7 +1417,7 @@ async function edExportVideo(){
     if(!blob||blob.size<2000) throw new Error("empty final");
     showResult("edResult",blob,"video-da-dung.mp4",false);
     jobEnd(true,"Dựng xong! Xem lại và tải xuống ở cuối mục Dựng Video.");
-  }catch(e){ resetEngine(); jobEnd(false,"Dựng lỗi — xem nhật ký. Thường do một đoạn có định dạng lạ: thử bỏ đoạn đó, hoặc rút ngắn dự án rồi xuất lại."); }
+  }catch(e){ resetEngine(); jobEnd(false,"Dựng lỗi — xem nhật ký. Thường do một đoạn có định dạng lạ: thử bỏ đoạn đó, hoặc rút ngắn dự án rồi xuất lại."+av1Note()); }
   window.__pBase=0; window.__pSpan=100; $("edExport").disabled=false;
 }
 
