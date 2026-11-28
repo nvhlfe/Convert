@@ -495,6 +495,7 @@ async function runFFmpeg(args, inputs, outName){
   for(const inp of inputs){ ffmpeg.FS("writeFile", inp.name, await FFmpeg.fetchFile(inp.file)); }
   await ffmpeg.run(...args);
   const data=ffmpeg.FS("readFile", outName);
+  if(!data||data.length<100) throw new Error("empty output");
   const all=[...inputs.map(i=>i.name), outName, "list.txt"];
   all.forEach(n=>{ try{ffmpeg.FS("unlink",n);}catch(e){} });
   return new Blob([data.buffer]);
